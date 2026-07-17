@@ -1,0 +1,94 @@
+stages:
+  - lint
+  - test
+  - build
+  - deploy
+
+variables:
+  AWS_REGION: "us-east-1"
+  AWS_ECR_REGISTRY: "://amazonaws.com"
+  ECR_REPOSITORY: "auth-microservice"
+  EKS_CLUSTER_NAME: "production-eks-cluster"
+  IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+  REDIS_URL: "redis://redis:6379/0"
+
+# --- AWS OIDC AUTHENTICATION TEMPLATE ---
+.aws_auth:
+  id_tokens:
+    AWS_JWT_TOKEN:
+      aud: https://gitlab.com
+  before_script:
+    - mkdir -p ~/.aws
+    - echo "Assuming AWS IAM Role via OIDC..."
+    - >
+      AWS_CREDENTIALS=$(aws sts assume-role-with-web-identity
+      --role-arn "${AWS_ROLE_ARN}"
+      --role-session-name "GitLabCI-${CI_PIPELINE_ID}"
+      --web-identity-token "${AWS_JWT_TOKEN}"
+      --duration-seconds 3600
+      --query "Credentials.[AccessKeyId,SecretAccessKey,SessionToken]"
+      --output text)
+    - export AWS_ACCESS_KEY_ID=$(echo "$AWS_CREDENTIALS" | awk '{print $1}')
+    - export AWS_SECRET_ACCESS_KEY=$(echo "$AWS_CREDENTIALS" | awk '{print $2}')
+    - export AWS_SESSION_TOKEN=$(echo "$AWS_CREDENTIALS" | awk '{print $3}')
+
+# --- LINT STAGE ---
+static_analysis:
+  stage: lint
+  image: python:3.11-slim
+  script:
+    - pip install flake8 black
+    - black --check .
+    - flake8 . --max-line-length=88
+  allow_failure: false
+
+# --- TEST STAGE ---
+automated_test_matrix:
+  stage: test
+  image: python:3.11-slim
+  services:
+    - name: redis:7-alpine
+      alias: redis
+  script:
+    - pip install -r requirements.txt pytest pytest-asyncio aiosqlite httpx
+    - pytest -v
+  only:
+    - merge_requests
+    - main
+
+# --- BUILD STAGE ---
+build_and_push_ecr:
+  stage: build
+  image: 
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+  services:
+    - docker:24.0.5-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  extends: .aws_auth
+  script:
+    - amazon-linux-extras install docker -y || yum install docker -y
+    - aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${AWS_ECR_REGISTRY}
+    - docker build -t ${AWS_ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG} -t ${AWS_ECR_REGISTRY}/${ECR_REPOSITORY}:latest .
+    - docker push ${AWS_ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+    - docker push ${AWS_ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+  only:
+    - main
+
+# --- DEPLOY STAGE ---
+deploy_to_eks_cluster:
+  stage: deploy
+  image:
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+  extends: .aws_auth
+  script:
+    - curl -LO "https://k8s.io(curl -L -s https://k8s.io)/bin/linux/amd64/kubectl"
+    - chmod +x ./kubectl && mv ./kubectl /usr/local/bin/kubectl
+    - aws eks update-kubeconfig --region ${AWS_REGION} --name ${EKS_CLUSTER_NAME}
+    - kubectl set image deployment/auth-service auth-container=${AWS_ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+    - kubectl rollout status deployment/auth-service
+  only:
+    - main
